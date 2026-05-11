@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+
+LOCK_FILE="/dev/shm/wsl_keepalive_lock"
+ENABLE_FLAG="$HOME/.wsl-keepalive/.enabled"
+DISTRO="${WSL_DISTRO_NAME:-Ubuntu-22.04}"
+
+start() {
+    if [ -f "$LOCK_FILE" ] && pgrep -f "sleep infinity" > /dev/null; then
+        echo "already running"
+        return
+    fi
+    
+    PS_CMD="\$s=([wmiclass]'Win32_ProcessStartup').CreateInstance(); \$s.ShowWindow=0; Invoke-WmiMethod -Class Win32_Process -Name Create -ArgumentList 'wsl.exe -d $DISTRO --exec sleep infinity', \$null, \$s"
+
+    powershell.exe -NoProfile -Command "$PS_CMD" >/dev/null 2>&1
+    
+    touch "$LOCK_FILE"
+    echo "started"
+}
+
+stop() {
+    pkill -f "sleep infinity"
+    rm -f "$LOCK_FILE"
+    echo "stopped"
+}
+
+status() {
+    if [ -f "$LOCK_FILE" ] && pgrep -f "sleep infinity" > /dev/null; then
+        echo "running: yes"
+    else
+        echo "running: no"
+    fi
+
+    if [ -f "$ENABLE_FLAG" ]; then
+        echo "autostart: enabled"
+    else
+        echo "autostart: disabled"
+    fi
+}
+
+enable() {
+    mkdir -p "$HOME/.wsl-keepalive"
+    touch "$ENABLE_FLAG"
+    if ! grep -q "# WSL-KeepAlive-Trigger" ~/.bashrc; then
+        echo -e "\n# WSL-KeepAlive-Trigger\n~/.local/bin/wsl-keepalive autostart" >> ~/.bashrc
+    fi
+    echo "autostart enabled"
+}
+
+disable() {
+    rm -f "$ENABLE_FLAG"
+    echo "autostart disabled"
+}
+
+autostart() {
+    if [ -f "$ENABLE_FLAG" ] && [ ! -f "$LOCK_FILE" ]; then
+        start >/dev/null 2>&1
+    fi
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    status) status ;;
+    enable) enable ;;
+    disable) disable ;;
+    autostart) autostart ;;
+    *) 
+        echo "usage: wsl-keepalive {start|stop|status|enable|disable|autostart}"
+        exit 1
+        ;;
+esac
