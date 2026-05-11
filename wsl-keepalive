@@ -10,7 +10,7 @@ start() {
         return
     fi
     
-    PS_CMD="\$s=([wmiclass]'Win32_ProcessStartup').CreateInstance(); \$s.ShowWindow=0; Invoke-WmiMethod -Class Win32_Process -Name Create -ArgumentList 'wsl.exe -d $DISTRO --exec sleep infinity', \$null, \$s"
+    PS_CMD="Start-Process -FilePath 'wsl.exe' -ArgumentList '-d $DISTRO --exec sleep infinity' -WindowStyle Hidden"
 
     powershell.exe -NoProfile -Command "$PS_CMD" >/dev/null 2>&1
     
@@ -53,7 +53,7 @@ disable() {
 }
 
 autostart() {
-    if [ -f "$ENABLE_FLAG" ] && [ ! -f "$LOCK_FILE" ]; then
+    if [ -f "$ENABLE_FLAG" ] && ! pgrep -f "sleep infinity" > /dev/null; then
         start >/dev/null 2>&1
     fi
 }
