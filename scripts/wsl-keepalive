@@ -1,0 +1,487 @@
+#!/usr/bin/env bash
+
+# --- Paths and constants ---------------------------------------------------
+# 所有状态文件都收敛到同一目录，便于排查、清理和迁移
+LOCK_FILE="/dev/shm/wsl_keepalive_lock"
+ENABLE_FLAG="$HOME/.wsl-keepalive/.enabled"
+STATE_DIR="$HOME/.wsl-keepalive"
+LOG_FILE="$STATE_DIR/wsl-keepalive.log"
+PID_FILE="$STATE_DIR/keepalive.pid"
+DISTRO_FILE="$STATE_DIR/distro"
+AUTOSTART_LOCK_DIR="/dev/shm/wsl_keepalive_autostart.lock"
+HELPER_SCRIPT="$STATE_DIR/run-keepalive.sh"
+INSTALL_DIR="$HOME/.local/bin"
+INSTALL_PATH="$INSTALL_DIR/wsl-keepalive"
+VERSION="0.3.0"
+AUTOSTART_RETRY_SECONDS=30
+
+get_script_path() {
+    local source_path="${BASH_SOURCE[0]}"
+
+    # 如果入口本身是软链接，则尽量解析到真实文件，避免后面记录到临时路径
+    if command -v readlink >/dev/null 2>&1; then
+        local resolved
+        resolved="$(readlink -f "$source_path" 2>/dev/null)"
+        if [ -n "$resolved" ]; then
+            source_path="$resolved"
+        fi
+    fi
+
+    printf '%s\n' "$source_path"
+}
+
+SCRIPT_PATH="$(get_script_path)"
+# DISTRO 在执行命令前再解析，避免脚本加载时把冷启动早期的空值缓存住
+DISTRO=""
+
+
+# --- Output and diagnostics ------------------------------------------------
+log() {
+    # 日志目录可能被 uninstall 或手工清理过，每次写入前都重新确保目录存在
+    mkdir -p "$STATE_DIR"
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
+}
+
+error() {
+    # 致命错误同时写入日志，方便排查 shell 启动阶段的瞬时问题
+    log "error: $*"
+    echo "error: $*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<EOF
+usage: wsl-keepalive {start|stop|status|enable|disable|doctor|uninstall|autostart|help|version}
+EOF
+}
+
+
+# --- Environment and runtime checks ---------------------------------------
+ensure_wsl() {
+    # 这里不追求识别所有内核细节，只做一个足够便宜的 WSL 环境保护
+    grep -qiE '(microsoft|wsl)' /proc/version 2>/dev/null || error "this script must run inside WSL"
+}
+
+powershell_ready() {
+    # 这里验证的是“当前时刻能否真的拉起 powershell.exe”，而不只是 PATH 中是否可见
+    powershell.exe -NoProfile -Command "exit 0" >/dev/null 2>&1
+}
+
+current_boot_id() {
+    cat /proc/sys/kernel/random/boot_id 2>/dev/null
+}
+
+resolve_distro() {
+    # 显式配置优先，便于用户覆盖自动检测结果
+    if [ -n "${WSL_KEEPALIVE_DISTRO:-}" ]; then
+        printf '%s\n' "$WSL_KEEPALIVE_DISTRO"
+        return
+    fi
+
+    # 正常情况下直接使用 WSL 提供的发行版名
+    if [ -n "${WSL_DISTRO_NAME:-}" ]; then
+        printf '%s\n' "$WSL_DISTRO_NAME"
+        return
+    fi
+
+    # WSL 冷启动早期环境变量可能还没准备好，此时回退到上次持久化的值
+    if [ -f "$DISTRO_FILE" ]; then
+        head -n 1 "$DISTRO_FILE" 2>/dev/null
+        return
+    fi
+
+    printf '\n'
+}
+
+ensure_distro() {
+    DISTRO="$(resolve_distro)"
+    [ -n "$DISTRO" ] || error "cannot determine distro; run inside the target WSL distro or set WSL_KEEPALIVE_DISTRO"
+}
+
+ensure_runtime() {
+    # start 依赖三件事：运行在 WSL、能调用 powershell.exe、能确定目标发行版
+    ensure_wsl
+    powershell_ready || error "powershell.exe is not ready"
+    ensure_distro
+}
+
+
+# --- State helpers ---------------------------------------------------------
+persist_distro() {
+    [ -n "$DISTRO" ] || return 0
+    mkdir -p "$STATE_DIR"
+
+    # 冷启动阶段可能暂时拿不到 WSL_DISTRO_NAME，所以保存最近一次成功解析到的值
+    printf '%s\n' "$DISTRO" > "$DISTRO_FILE"
+}
+
+is_running() {
+    # 运行状态完全以 pid 文件为准；lock 文件只是辅助标记，不参与真值判断
+    if [ ! -f "$PID_FILE" ]; then
+        return 1
+    fi
+
+    local boot_id pid current_id
+    read -r boot_id pid < "$PID_FILE" 2>/dev/null || true
+    current_id="$(current_boot_id)"
+
+    if [ -z "$boot_id" ] || [ -z "$pid" ] || [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+        # pid 文件一旦损坏就直接丢弃，避免后面反复误判
+        rm -f "$PID_FILE"
+        return 1
+    fi
+
+    # WSL 重启后 pid 可能被系统复用，先用 boot_id 排除旧状态文件
+    if [ "$boot_id" != "$current_id" ]; then
+        log "stale pid file detected: boot_id mismatch"
+        rm -f "$PID_FILE"
+        return 1
+    fi
+
+    if kill -0 "$pid" 2>/dev/null; then
+        return 0
+    fi
+
+    # 进程已经不存在时顺手清掉陈旧 pid 文件
+    rm -f "$PID_FILE"
+    return 1
+}
+
+installed_from_expected_path() {
+    [ "$SCRIPT_PATH" = "$INSTALL_PATH" ]
+}
+
+trigger_command_path() {
+    # 正常优先走安装后的稳定入口；只有未安装时才回退到当前脚本路径
+    if [ -x "$INSTALL_PATH" ]; then
+        printf '%s\n' "$INSTALL_PATH"
+    else
+        printf '%s\n' "$SCRIPT_PATH"
+    fi
+}
+
+
+# --- Shell integration helpers --------------------------------------------
+active_rc_file() {
+    local shell_name
+    shell_name="$(basename "${SHELL:-bash}")"
+
+    # 只处理当前支持的常见 shell；未识别时默认落到 bash
+    case "$shell_name" in
+        zsh) printf '%s\n' "$HOME/.zshrc" ;;
+        bash|*) printf '%s\n' "$HOME/.bashrc" ;;
+    esac
+}
+
+append_autostart_trigger() {
+    local rc_file trigger_path
+    rc_file="$(active_rc_file)"
+    trigger_path="$(trigger_command_path)"
+
+    # 这里写入的是安装后的稳定路径；这样用户移动仓库目录后 autostart 也不会失效
+    if ! grep -Fq "$trigger_path autostart" "$rc_file" 2>/dev/null; then
+        printf '\n# WSL-KeepAlive-Trigger\n%q autostart\n' "$trigger_path" >> "$rc_file"
+        log "autostart trigger appended to $rc_file"
+    else
+        log "autostart trigger already present in $rc_file"
+    fi
+}
+
+remove_autostart_trigger() {
+    local rc_file tmp_file
+
+    for rc_file in "$HOME/.bashrc" "$HOME/.zshrc"; do
+        [ -f "$rc_file" ] || continue
+
+        tmp_file="$rc_file.wsl-keepalive.tmp"
+
+        # 安装时写入的是固定两行块，这里按块删除，避免误伤用户自己的配置
+        awk '
+            $0 == "# WSL-KeepAlive-Trigger" { skip = 1; next }
+            skip == 1 { skip = 0; next }
+            { print }
+        ' "$rc_file" > "$tmp_file" && mv "$tmp_file" "$rc_file"
+
+        log "autostart trigger removed from $rc_file"
+    done
+}
+
+
+# --- Process launch helpers ------------------------------------------------
+ps_quote() {
+    # PowerShell 单引号字符串中的单引号需要成对转义
+    printf "%s" "$1" | sed "s/'/''/g"
+}
+
+write_helper_script() {
+    mkdir -p "$STATE_DIR"
+
+    # helper 由 Windows 侧拉起的 wsl.exe 直接执行，内容保持极简，减少转义和时序变量
+    cat > "$HELPER_SCRIPT" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+STATE_DIR="$HOME/.wsl-keepalive"
+PID_FILE="$STATE_DIR/keepalive.pid"
+mkdir -p "$STATE_DIR"
+printf '%s %s\n' "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" "$$" > "$PID_FILE"
+exec sleep infinity
+EOF
+
+    chmod 0755 "$HELPER_SCRIPT"
+}
+
+spawn_autostart_retry() {
+    local command_path
+    command_path="$(trigger_command_path)"
+    log "autostart retry worker spawned for $command_path"
+
+    # shell 启动阶段经常过早，这里放到后台慢慢等，避免阻塞终端初始化
+    nohup bash -c '
+command_path="$1"
+lock_dir="$2"
+retries="$3"
+log_file="$4"
+
+log_bg() {
+    mkdir -p "$(dirname "$log_file")"
+    printf "%s %s\n" "$(date "+%Y-%m-%d %H:%M:%S")" "$*" >> "$log_file"
+}
+
+cleanup() {
+    # 无论成功失败都释放锁，不然下次 shell 启动会一直认为 worker 还在跑
+    log_bg "autostart worker exiting"
+    rm -rf "$lock_dir"
+}
+
+trap cleanup EXIT
+
+for ((i=1; i<=retries; i++)); do
+    # 有些终端会并发触发多个 autostart，这里先看是否已经被其他实例拉起
+    if "$command_path" status 2>/dev/null | grep -q "running: yes"; then
+        log_bg "autostart worker detected running at attempt=$i"
+        exit 0
+    fi
+
+    # start 自己会做完整检查；worker 这里只负责重复尝试直到环境稳定
+    if "$command_path" start >/dev/null 2>&1; then
+        log_bg "autostart worker start succeeded at attempt=$i"
+        exit 0
+    fi
+
+    log_bg "autostart worker retrying attempt=$i"
+    sleep 1
+done
+
+log_bg "autostart worker gave up after retries=$retries"
+exit 0
+' _ "$command_path" "$AUTOSTART_LOCK_DIR" "$AUTOSTART_RETRY_SECONDS" "$LOG_FILE" >/dev/null 2>&1 &
+}
+
+
+# --- Commands --------------------------------------------------------------
+start() {
+    ensure_runtime
+    persist_distro
+    log "start requested for distro=$DISTRO"
+
+    # 手动 start 和 autostart 重试都会走到这里，所以先做幂等保护
+    if is_running; then
+        log "start skipped: already running"
+        echo "already running"
+        return
+    fi
+
+    write_helper_script
+
+    local ps_distro ps_helper ps_cmd
+    ps_distro="$(ps_quote "$DISTRO")"
+    ps_helper="$(ps_quote "$HELPER_SCRIPT")"
+
+    # 参数按数组交给 Start-Process，避免 bash、PowerShell 和 wsl.exe 三层引号互相打架
+    ps_cmd="Start-Process -FilePath 'wsl.exe' -ArgumentList @('-d', '$ps_distro', '--exec', 'bash', '$ps_helper') -WindowStyle Hidden"
+    log "helper script prepared: $HELPER_SCRIPT"
+    log "powershell start command prepared"
+
+    if ! powershell.exe -NoProfile -Command "$ps_cmd" >/dev/null 2>&1; then
+        error "failed to launch keepalive process via powershell.exe"
+    fi
+
+    local i
+
+    # 冷启动时 wsl.exe 拉起 bash 可能稍慢，因此这里保留一个短轮询窗口等待 pid 文件落地
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+        if is_running; then
+            touch "$LOCK_FILE"
+            log "start succeeded state=$(cat "$PID_FILE" 2>/dev/null)"
+            echo "started"
+            return
+        fi
+
+        log "start waiting attempt=$i pid_file=$(cat "$PID_FILE" 2>/dev/null || true)"
+        sleep 0.2
+    done
+
+    rm -f "$LOCK_FILE" "$PID_FILE"
+    error "keepalive process did not come up"
+}
+
+stop() {
+    log "stop requested"
+
+    if is_running; then
+        local boot_id pid
+        read -r boot_id pid < "$PID_FILE"
+
+        # helper 最终会 exec 成 sleep infinity，直接杀掉这个 pid 即可
+        kill "$pid" 2>/dev/null || true
+    fi
+
+    # stop 后一并清掉本地状态，避免 status 继续看到旧数据
+    rm -f "$PID_FILE"
+    rm -f "$LOCK_FILE"
+    log "stop completed"
+    echo "stopped"
+}
+
+status() {
+    # status 顺手同步一下 lock 文件，避免辅助标记长期漂移
+    if is_running; then
+        touch "$LOCK_FILE"
+        echo "running: yes"
+    else
+        rm -f "$LOCK_FILE"
+        echo "running: no"
+    fi
+
+    if [ -f "$ENABLE_FLAG" ]; then
+        echo "autostart: enabled"
+    else
+        echo "autostart: disabled"
+    fi
+
+    echo "log: $LOG_FILE"
+}
+
+enable() {
+    mkdir -p "$STATE_DIR"
+    ensure_distro
+    persist_distro
+    touch "$ENABLE_FLAG"
+    log "enable requested from shell=${SHELL:-unknown}"
+    append_autostart_trigger
+
+    # enable 的语义包含“从现在开始生效”，因此当前未运行时直接拉起一次
+    if ! is_running; then
+        start >/dev/null
+    fi
+
+    log "enable completed"
+    echo "autostart enabled"
+}
+
+disable() {
+    # disable 只关闭未来自动启动，不主动停止当前 keepalive 进程
+    rm -f "$ENABLE_FLAG"
+    log "disable completed"
+    echo "autostart disabled"
+}
+
+doctor() {
+    local rc_file
+    DISTRO="$(resolve_distro)"
+    rc_file="$(active_rc_file)"
+
+    # doctor 输出面向人工阅读，字段保持平铺，便于直接复制到 issue 或聊天里
+    echo "version: $VERSION"
+    echo "script_path: $SCRIPT_PATH"
+    echo "installed_path: $INSTALL_PATH"
+    echo "shell: ${SHELL:-unknown}"
+    echo "rc_file: $rc_file"
+    echo "wsl: $([ -n "$(current_boot_id)" ] && grep -qiE '(microsoft|wsl)' /proc/version 2>/dev/null && echo yes || echo no)"
+    echo "powershell.exe: $(powershell_ready && echo yes || echo no)"
+    echo "distro: ${DISTRO:-<empty>}"
+
+    # 同时展示当前解析值和持久化值，便于排查冷启动早期的环境差异
+    echo "distro_file: $(test -f "$DISTRO_FILE" && cat "$DISTRO_FILE" || printf '<missing>')"
+    echo "installed: $([ -x "$INSTALL_PATH" ] && echo yes || echo no)"
+    echo "invoked_from_install_path: $(installed_from_expected_path && echo yes || echo no)"
+    echo "enabled: $([ -f "$ENABLE_FLAG" ] && echo yes || echo no)"
+    echo "running: $(is_running && echo yes || echo no)"
+    echo "rc_trigger_present: $(grep -Fq "$(trigger_command_path) autostart" "$rc_file" 2>/dev/null && echo yes || echo no)"
+    echo "log: $LOG_FILE"
+}
+
+uninstall() {
+    log "uninstall requested"
+
+    # 卸载按“先停服务，再删入口，最后删状态”的顺序清理，避免半途中断留下脏状态
+    disable >/dev/null 2>&1 || true
+    stop >/dev/null 2>&1 || true
+    remove_autostart_trigger
+    rm -f "$INSTALL_PATH"
+    rm -f "$LOCK_FILE"
+    rm -rf "$AUTOSTART_LOCK_DIR"
+    rm -rf "$STATE_DIR"
+    echo "uninstalled"
+}
+
+autostart() {
+    log "autostart invoked"
+    DISTRO="$(resolve_distro)"
+
+    # 未启用时直接安静退出，避免每次开 shell 都产生无意义动作
+    if [ ! -f "$ENABLE_FLAG" ]; then
+        log "autostart skipped"
+        return 0
+    fi
+
+    # shell rc 可能重复触发，这里先做一次快速短路
+    if is_running; then
+        log "autostart skipped"
+        return 0
+    fi
+
+    # 锁目录用于合并并发 autostart，避免多个 shell 同时各自拉起一个 worker
+    if ! mkdir "$AUTOSTART_LOCK_DIR" 2>/dev/null; then
+        log "autostart skipped: lock busy"
+        return 0
+    fi
+
+    # autostart 可能被其他环境误调用，进入后台前再做一次环境保护
+    if ! grep -qiE '(microsoft|wsl)' /proc/version 2>/dev/null; then
+        log "autostart skipped: not running inside WSL"
+        rm -rf "$AUTOSTART_LOCK_DIR"
+        return 0
+    fi
+
+    if [ -z "$DISTRO" ]; then
+        log "autostart skipped: distro is empty"
+        rm -rf "$AUTOSTART_LOCK_DIR"
+        return 0
+    fi
+
+    # autostart 只负责投递后台重试任务；真正的启动留给 worker 去做
+    log "autostart scheduled background retry"
+    spawn_autostart_retry
+    return 0
+}
+
+
+# --- Command dispatch ------------------------------------------------------
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    status) status ;;
+    enable) enable ;;
+    disable) disable ;;
+    doctor) doctor ;;
+    uninstall) uninstall ;;
+    autostart) autostart ;;
+    help|--help|-h|"") usage ;;
+    version|--version|-v) echo "$VERSION" ;;
+    *)
+        # 未知子命令沿用 usage + 非零退出码，方便脚本调用方判错
+        usage
+        exit 1
+        ;;
+esac
