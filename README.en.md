@@ -2,9 +2,34 @@
 
 [简体中文](./README.md)
 
+## Native WSL 2 keepalive: this script is no longer needed
+
+**With WSL 2 and WSL version 2.5.4 or later, native configuration can keep your distributions running, so this script is no longer needed.**
+
+Create or edit `%UserProfile%\.wslconfig` in your Windows user directory (not `/etc/wsl.conf` inside a distribution) and add the following configuration. If a `[general]` section already exists, merge the setting into it instead of adding another section:
+
+```ini
+[general]
+instanceIdleTimeout=-1
+```
+
+`instanceIdleTimeout=-1` disables automatic distribution shutdown when idle.
+
+After saving the configuration, run the following command in **Windows PowerShell**, then relaunch WSL to apply it:
+
+```powershell
+wsl --shutdown
+```
+
+**Warning: this command stops all running WSL distributions. Save your work first.**
+
+If this script is already installed, run `wsl-keepalive uninstall` inside WSL to remove it. Older WSL versions can still use this script; its usage instructions remain below.
+
+Official references: [General WSL settings](https://learn.microsoft.com/en-us/windows/wsl/wsl-config#general-wsl-settings) · [WSL 2.5.4 release notes](https://github.com/microsoft/WSL/releases/tag/2.5.4)
+
 `wsl-keepalive` is a small Bash script that keeps a WSL distribution alive by maintaining a background `sleep infinity` process inside the target distro
 
-It is useful when you want WSL to stay alive in the background instead of shutting down shortly after the last Linux process exits
+For older WSL versions without the native configuration above, this script can keep WSL alive in the background instead of letting it shut down shortly after the last Linux process exits
 
 ## How it works
 

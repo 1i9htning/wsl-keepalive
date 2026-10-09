@@ -2,9 +2,34 @@
 
 [English](./README.en.md)
 
+## WSL 2 原生保活：无需再使用本脚本
+
+**使用 WSL 2 且 WSL 版本为 2.5.4 或更高时，可以通过原生配置保持发行版运行，不再需要本脚本。**
+
+在 Windows 用户目录下创建或编辑 `%UserProfile%\.wslconfig`（不是发行版内的 `/etc/wsl.conf`），添加以下配置。如果已有 `[general]` 节，请将该设置合并到现有节中，不要重复添加节：
+
+```ini
+[general]
+instanceIdleTimeout=-1
+```
+
+`instanceIdleTimeout=-1` 表示禁用发行版空闲时的自动关闭。
+
+保存配置后，在 **Windows PowerShell** 中运行以下命令，然后重新启动 WSL，使配置生效：
+
+```powershell
+wsl --shutdown
+```
+
+**注意：此命令会停止所有正在运行的 WSL 发行版，请先保存工作。**
+
+如果已安装本脚本，可以在 WSL 中运行 `wsl-keepalive uninstall` 将其移除。旧版 WSL 仍可使用本脚本，相关用法保留如下。
+
+官方说明：[WSL 通用设置](https://learn.microsoft.com/en-us/windows/wsl/wsl-config#general-wsl-settings) · [WSL 2.5.4 发布说明](https://github.com/microsoft/WSL/releases/tag/2.5.4)
+
 `wsl-keepalive` 是一个小型 Bash 脚本，用来通过在目标发行版中维持一个后台 `sleep infinity` 进程，让对应的 WSL 发行版持续保持运行状态
 
-当你希望 WSL 在后台持续存活，而不是在最后一个 Linux 进程退出后很快自动关闭时，这个脚本会比较有用
+对于不支持上述原生配置的旧版 WSL，当你希望 WSL 在后台持续存活，而不是在最后一个 Linux 进程退出后很快自动关闭时，可以使用这个脚本
 
 ## 工作原理
 
