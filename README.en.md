@@ -2,6 +2,8 @@
 
 [简体中文](./README.md)
 
+> A simple WSL background keep-alive script.
+
 ## Native WSL 2 keepalive: this script is no longer needed
 
 **With WSL 2 and WSL version 2.5.4 or later, native configuration can keep your distributions running, so this script is no longer needed.**
